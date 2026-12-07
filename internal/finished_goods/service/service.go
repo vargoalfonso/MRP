@@ -408,7 +408,15 @@ func (s *service) GetParameterizedSummary(ctx context.Context, uniqCode string) 
 		return nil, apperror.NotFound("finished goods tidak ditemukan")
 	}
 
+	// Target Stock = ceil(PRL bulan aktif / working days × constanta safety stock).
+	// Bila parameternya belum lengkap, kembali ke min_stock kanban (perilaku lama).
 	targetStockQty := r.MinStock
+	parameterSource := "kanban_parameters"
+	targetCalc, calcInfo := s.computeSafetyStockTarget(ctx, r.UniqCode)
+	if targetCalc != nil {
+		targetStockQty = targetCalc
+		parameterSource = "safety_stock_parameters"
+	}
 	currentKanban := computeKanbanCount(r.StockQty, r.KanbanQty)
 	stockGapToTarget := computeStockToComplete(r.StockQty, targetStockQty)
 	kanbanNeed := computeKanbanNeed(r.StockQty, targetStockQty, r.KanbanQty)
@@ -435,7 +443,8 @@ func (s *service) GetParameterizedSummary(ctx context.Context, uniqCode string) 
 		StockToKanbanPCS:    stockToKanbanPCS,
 		StockAfterReplenish: stockAfterReplenish,
 		Status:              status,
-		ParameterSource:     "kanban_parameters",
+		ParameterSource:     parameterSource,
+		TargetStockCalc:     calcInfo,
 	}, nil
 }
 
