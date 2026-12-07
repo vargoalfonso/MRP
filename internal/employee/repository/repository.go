@@ -110,7 +110,7 @@ func (r *repository) Update(ctx context.Context, id int64, req models.UpdateEmpl
 		"join_date":     req.JoinDate,
 		"role_id":       req.RoleID,
 		"department_id": req.DepartmentID,
-		"reports_to_id": req.ReportsToID,
+		"reports_to_id": req.ReportsToID.Int64Ptr(),
 		"status":        req.Status,
 		"notes":         req.Notes,
 	}
@@ -175,7 +175,7 @@ func (r *repository) Create(ctx context.Context, req models.CreateEmployeeReques
 		JoinDate:     req.JoinDate,
 		RoleID:       req.RoleID,
 		DepartmentID: req.DepartmentID,
-		ReportsToID:  req.ReportsToID,
+		ReportsToID:  req.ReportsToID.Int64Ptr(),
 		Status:       req.Status,
 		Notes:        req.Notes,
 		CreatedAt:    time.Now(),
