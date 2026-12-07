@@ -228,6 +228,11 @@ func mapWriteError(err error) error {
 		case "23503":
 			return apperror.BadRequest("referensi data employee tidak valid")
 		case "23505":
+			if strings.HasSuffix(pgErr.ConstraintName, "_pkey") {
+				// Bentrok primary key = sequence ID tidak sinkron; biarkan
+				// service mencatat dan melaporkannya dengan jelas.
+				return err
+			}
 			return apperror.Conflict("data employee sudah terdaftar")
 		}
 	}

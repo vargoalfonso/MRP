@@ -2,10 +2,12 @@ package service
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log"
 	"net/url"
 	"os"
+	"strings"
 	"time"
 
 	authModels "github.com/ganasa18/go-template/internal/auth/models"
@@ -15,6 +17,7 @@ import (
 	"github.com/ganasa18/go-template/pkg/apperror"
 	email "github.com/ganasa18/go-template/pkg/email"
 	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5/pgconn"
 )
 
 type IEmployeeService interface {
@@ -76,53 +79,79 @@ func (s *service) Create(ctx context.Context, req models.CreateEmployeeRequest) 
 	// 	req.ReportsToID = nil
 	// }
 
+	var sendInvite func()
+
 	err := s.repo.Tx(ctx, func(txRepo employeeRepo.IEmployeeRepository) error {
+		db := txRepo.GetTx().WithContext(ctx)
 
 		// ==============================
 		// 🔥 1. VALIDASI EMAIL
 		// ==============================
 		exist, err := txRepo.IsEmailExist(ctx, req.Email)
 		if err != nil {
-			return err
+			return wrapStep("cek email employee", err)
 		}
 		if exist {
 			return apperror.Conflict("employee email sudah terdaftar")
 		}
 
-		_, err = s.authRepo.FindByEmail(ctx, req.Email)
-		if err == nil {
+		// Cek user TERMASUK yang sudah di-soft-delete: constraint UNIQUE(email)
+		// dan UNIQUE(username) di tabel users tetap berlaku untuk baris itu.
+		var existing authModels.User
+		res := db.Unscoped().
+			Where("email = ? OR username = ?", req.Email, req.Email).
+			Limit(1).
+			Find(&existing)
+		if res.Error != nil {
+			return wrapStep("cek email user", res.Error)
+		}
+		reuseDeleted := res.RowsAffected > 0
+		if reuseDeleted && !existing.DeletedAt.Valid {
 			return apperror.Conflict("user email sudah terdaftar")
 		}
-
-		// if req.ReportsToID != nil {
-		// 	if _, err := txRepo.FindByID(ctx, *req.ReportsToID); err != nil {
-		// 		return apperror.BadRequest("reports_to_id tidak valid")
-		// 	}
-		// }
 
 		// ==============================
 		// 🔥 2. CREATE EMPLOYEE
 		// ==============================
 		emp, err := txRepo.Create(ctx, req)
 		if err != nil {
-			return err
+			return wrapStep("simpan employee", err)
 		}
 		employee = emp
 
 		// ==============================
-		// 🔥 3. CREATE USER (DALAM TX)
+		// 🔥 3. CREATE USER (DALAM TX YANG SAMA)
 		// ==============================
-		user := authModels.User{
-			Username:   req.Email,
-			Email:      req.Email,
-			Password:   "",
-			Roles:      "user",
-			IsVerified: false,
-		}
-
-		// 🔥 IMPORTANT: harus pakai TX
-		if err := s.authRepo.Create(ctx, &user); err != nil {
-			return err
+		var userID int64
+		if reuseDeleted {
+			// Pulihkan akun lama yang pernah dihapus, jangan insert baris baru.
+			if err := db.Unscoped().
+				Model(&authModels.User{}).
+				Where("id = ?", existing.ID).
+				Updates(map[string]interface{}{
+					"deleted_at":  nil,
+					"username":    req.Email,
+					"email":       req.Email,
+					"password":    "",
+					"roles":       "user",
+					"is_verified": false,
+					"updated_at":  time.Now(),
+				}).Error; err != nil {
+				return wrapStep("pulihkan user", err)
+			}
+			userID = existing.ID
+		} else {
+			user := authModels.User{
+				Username:   req.Email,
+				Email:      req.Email,
+				Password:   "",
+				Roles:      "user",
+				IsVerified: false,
+			}
+			if err := db.Create(&user).Error; err != nil {
+				return wrapStep("simpan user", err)
+			}
+			userID = user.ID
 		}
 
 		// ==============================
@@ -131,7 +160,7 @@ func (s *service) Create(ctx context.Context, req models.CreateEmployeeRequest) 
 		token := uuid.NewString()
 
 		activation := models.UserActivation{
-			UserID:    user.ID,
+			UserID:    userID,
 			Token:     token,
 			ExpiredAt: time.Now().Add(24 * time.Hour),
 			Used:      false,
@@ -139,25 +168,26 @@ func (s *service) Create(ctx context.Context, req models.CreateEmployeeRequest) 
 		}
 
 		if err := txRepo.SaveActivationToken(ctx, &activation); err != nil {
-			return err
+			return wrapStep("simpan token aktivasi", err)
 		}
 
 		// ==============================
 		// 🔥 5. SEND EMAIL (ASYNC)
 		// ==============================
-		go func(to, name, token string) {
+		sendInvite = func() {
+			go func(to, name, token string) {
 
-			link := fmt.Sprintf(
-				"%s/set-password?token=%s",
-				os.Getenv("BASE_URL"),
-				url.QueryEscape(token),
-			)
+				link := fmt.Sprintf(
+					"%s/set-password?token=%s",
+					os.Getenv("BASE_URL"),
+					url.QueryEscape(token),
+				)
 
-			currentDate := time.Now().Format("Mon, Jan 02 2006 15:04")
+				currentDate := time.Now().Format("Mon, Jan 02 2006 15:04")
 
-			subject := "Set Password Account"
+				subject := "Set Password Account"
 
-			body := fmt.Sprintf(`
+				body := fmt.Sprintf(`
 <!DOCTYPE html>
 <html lang="en">
 <head>
@@ -422,20 +452,21 @@ func (s *service) Create(ctx context.Context, req models.CreateEmployeeRequest) 
 </body>
 </html>
 `,
-				currentDate,
-				name,
-				link,
-			)
+					currentDate,
+					name,
+					link,
+				)
 
-			if err := email.SendEmail(
-				[]string{to},
-				subject,
-				body,
-			); err != nil {
-				log.Println("failed send email:", err)
-			}
+				if err := email.SendEmail(
+					[]string{to},
+					subject,
+					body,
+				); err != nil {
+					log.Println("failed send email:", err)
+				}
 
-		}(req.Email, req.FullName, token)
+			}(req.Email, req.FullName, token)
+		}
 
 		return nil
 	})
@@ -444,5 +475,40 @@ func (s *service) Create(ctx context.Context, req models.CreateEmployeeRequest) 
 		return nil, err
 	}
 
+	// Email undangan dikirim setelah commit, supaya tidak terkirim
+	// untuk data yang ternyata gagal disimpan.
+	if sendInvite != nil {
+		sendInvite()
+	}
+
 	return employee, nil
+}
+
+// wrapStep mengubah error database menjadi pesan yang jelas dan mencatat
+// penyebab aslinya di log server (error 500 tidak menampilkan detail ke klien).
+func wrapStep(step string, err error) error {
+	if err == nil {
+		return nil
+	}
+	if _, ok := apperror.As(err); ok {
+		return err
+	}
+
+	log.Printf("create employee: gagal %s: %v", step, err)
+
+	var pgErr *pgconn.PgError
+	if errors.As(err, &pgErr) {
+		switch {
+		case pgErr.Code == "23505" && strings.HasSuffix(pgErr.ConstraintName, "_pkey"):
+			// Bentrok primary key = sequence ID tidak sinkron (biasanya setelah import data).
+			return apperror.InternalWrap(fmt.Sprintf("gagal %s: sequence ID tabel %s tidak sinkron", step, pgErr.TableName), err)
+		case pgErr.Code == "23505":
+			return apperror.Conflict(fmt.Sprintf("gagal %s: data sudah terdaftar (%s)", step, pgErr.ConstraintName))
+		case pgErr.Code == "23503":
+			return apperror.BadRequest(fmt.Sprintf("gagal %s: referensi tidak valid (%s)", step, pgErr.ConstraintName))
+		case pgErr.Code == "42P01":
+			return apperror.InternalWrap(fmt.Sprintf("gagal %s: tabel belum ada, jalankan migrasi", step), err)
+		}
+	}
+	return apperror.InternalWrap("gagal "+step, err)
 }

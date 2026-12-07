@@ -169,6 +169,20 @@ type FGParameterizedSummary struct {
 	StockAfterReplenish *float64 `json:"stock_after_replenish"`
 	Status              string   `json:"status"`
 	ParameterSource     string   `json:"parameter_source"`
+	// Rincian hitungan Target Stock (null bila memakai min_stock kanban).
+	TargetStockCalc *FGTargetStockCalc `json:"target_stock_calc"`
+}
+
+// FGTargetStockCalc menjelaskan dari mana Target Stock berasal.
+type FGTargetStockCalc struct {
+	Formula         string  `json:"formula"`
+	Period          string  `json:"period"`
+	PRLTotal        float64 `json:"prl_total"`
+	WorkingDays     int     `json:"working_days"`
+	DailyUsage      float64 `json:"daily_usage"`
+	CalculationType string  `json:"calculation_type"`
+	Constanta       float64 `json:"constanta"`
+	Result          float64 `json:"result"`
 }
 
 // ---------------------------------------------------------------------------
